@@ -889,6 +889,10 @@ function cmd_create() {
 
         local img_name
         img_name=$(basename "$CLOUD_IMAGE_URL")
+        # FreeBSD cloud images run nuageinit: no /bin/bash, no systemctl, and
+        # the sudoers rule below is written but sudo itself is not installed.
+        local is_freebsd=false
+        [[ "${img_name,,}" == *freebsd* ]] && is_freebsd=true
         local base_img="${LIBVIRT_IMAGES}/${img_name}"
         local disk_path="${LIBVIRT_IMAGES}/${name}.qcow2"
         local seed_path="${LIBVIRT_IMAGES}/${name}-seed.img"
@@ -929,9 +933,17 @@ function cmd_create() {
         local ci_runcmd="" ci_packages="" ci_write_files=""
 
         if [[ "$stealth" != true ]]; then
-            ci_packages="packages:
+            if [[ "$is_freebsd" == true ]]; then
+                ci_packages="packages:
+  - qemu-guest-agent
+  - sudo"
+                ci_runcmd="  - sysrc qemu_guest_agent_enable=YES
+  - service qemu-guest-agent start"
+            else
+                ci_packages="packages:
   - qemu-guest-agent"
-            ci_runcmd="  - systemctl enable --now qemu-guest-agent"
+                ci_runcmd="  - systemctl enable --now qemu-guest-agent"
+            fi
         else
             # In stealth mode: purge packages that leak VM identity
             ci_runcmd="  - apt-get purge -y open-vm-tools open-vm-tools-desktop 2>/dev/null || true
@@ -977,13 +989,18 @@ ${gpu_marker}"
             fi
         fi
 
+        # FreeBSD has no /bin/bash (ports install it to /usr/local/bin), so a
+        # bash login shell there leaves the user unable to log in.
+        local ci_shell="/bin/bash"
+        [[ "$is_freebsd" == true ]] && ci_shell="/bin/sh"
+
         {
             cat <<CIEOF
 #cloud-config
 users:
   - name: ubuntu
     lock_passwd: true
-    shell: /bin/bash
+    shell: ${ci_shell}
     sudo: ALL=(ALL) NOPASSWD:ALL
     ssh_authorized_keys:
       - ${pub_key}
@@ -1036,6 +1053,9 @@ CIEOF
                 --network network=default,model=virtio
                 --channel unix,target.type=virtio,target.name=org.qemu.guest_agent.0
                 --graphics none
+                # Debian genericcloud hangs at boot without a video device;
+                # VGA is harmless for the others and keeps the serial console.
+                --video vga
                 --import
                 --noautoconsole
             )
